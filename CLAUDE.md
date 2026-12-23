@@ -8,6 +8,10 @@ This repo turns the design into firmware. The design is settled enough to build 
 
 | File | What it is |
 |---|---|
+| `docs/STATUS.md` | **Current progress**: what's built, decisions made during implementation, what's next, what's waiting on the user. Keep it up to date. |
+| `docs/simulator.md` | Running the desktop simulator: options, MIDI, key map, macropad setup, headless screenshots. |
+| `docs/plugin.md` | The JUCE/WebView plugin (VST3, AU MIDI FX, standalone) for testing in a DAW: build, hosts, how it maps the device. |
+| `docs/bringup.md` | Breadboard wiring, flashing, the bring-up log, troubleshooting, programming the macropad. |
 | `docs/CARMI-spec.md` | The full feature and UI spec (exported from the planning doc). Source of truth for behaviour. |
 | `docs/mockup/carmi-mockup.html` | Interactive mockup of every screen. Open it in a browser; keyboard shortcuts are listed on the page. Its JS is working reference logic. |
 | `docs/mockup-reference.md` | Map of the mockup's JS functions to firmware modules, plus what the mockup fakes. |
@@ -24,7 +28,8 @@ This repo turns the design into firmware. The design is settled enough to build 
 - **Display:** 2.4" 320×240 IPS LCD over SPI (ST7789 or ILI9341). Black background, small fixed-meaning palette, pixel fonts from **U8g2** (see `docs/display.md`).
 - **MIDI:** DIN/TRS in and out on a UART (opto-isolated input, 6N138 or H11L1), plus USB MIDI device via Adafruit TinyUSB. Port count is still open (see below).
 - **Storage:** LittleFS on the onboard flash.
-- Pin assignments are not decided yet. Keep them in one header (`firmware/src/pins.h`) so they're easy to change.
+- Pin assignments live in one header, `firmware/src/pins.h` (breadboard map agreed 2026-11-29; summary in `docs/STATUS.md`). Change pins only with the user's OK. GP2–GP15 are reserved for the custom PCB's keys and encoder.
+- Prototype hardware: 2.8" 320×240 SPI TFT (ILI9341 expected), an Arduino-style MIDI shield run at 3.3 V, and a 12-key 2-knob USB macropad on a PIO USB host port (GP26/27). Wiring and bring-up steps: `docs/bringup.md`.
 
 ## Architecture
 
@@ -32,12 +37,16 @@ Keep the musical logic free of hardware so it can be unit-tested on the host (an
 
 ```
 firmware/
-  platformio.ini        envs: pico2 (device), native (host tests)
-  src/                  main.cpp, pins.h, the glue between the pieces
+  platformio.ini        envs: pico2 (device), sim (desktop simulator), native (host tests)
+  src/                  main.cpp, pins.h, the glue between the pieces; src/sim/ is the simulator's main
   lib/engine/           pure C++17: arp, step editor, velocity, chords, chord sequencer, split, note tracking, clock maths, preset model
-  lib/ui/               screens, navigation, key/encoder handling, drawing (talks to engine through a narrow interface)
-  lib/hal/              display, keys/encoder scan, MIDI ports, storage, timers
-  test/                 native unit tests for lib/engine
+  lib/ui/               screens, navigation, key/encoder handling, drawing through ui::Canvas (no graphics library); talks to the engine only via EngineCommand / EngineSnapshot
+  lib/softgfx/          ui::Canvas over a plain RGB565 framebuffer + the U8g2 fonts and role table (no dependencies; used by the plugin)
+  lib/gfx/              ui::Canvas over LovyanGFX (device and simulator), using softgfx's fonts
+  lib/hal/              device: display, keys/encoder scan, MIDI ports, storage, timers
+  lib/hal_sim/          simulator: SDL keys/mouse, CoreMIDI via RtMidi
+  test/                 native unit tests for lib/engine, lib/ui and lib/softgfx
+plugin/                 JUCE plugin (VST3/AU/standalone): engine + firmware UI in a WebView (docs/plugin.md)
 ```
 
 - `lib/engine` must not include Arduino headers. It takes events in (note on/off from each source, clock ticks, transport, parameter changes) and emits MIDI events out. Give it a deterministic RNG with a seed so tests are repeatable.
@@ -72,8 +81,19 @@ Get step 1 making sound through a real synth before building screens beyond ARP.
 - Display: 320×240 IPS LCD is the plan; a 256×128 grayscale OLED (SSD1363) was the alternative.
 - Panic in play mode: long-press Back is panic in edit mode, but Back is a chord key in play mode.
 
+## Building and testing
+
+PlatformIO lives in `~/.platformio/penv` (not on PATH). From `firmware/`:
+
+- `~/.platformio/penv/bin/pio test -e native`: engine and UI unit tests (Unity), one folder per suite under `test/`.
+- `~/.platformio/penv/bin/pio run -e sim && .pio/build/sim/program`: desktop simulator (needs `brew install sdl2 rtmidi pkg-config`). `--shot f.bmp --keys ... --notes ...` renders a frame headless, useful for checking a screen; `--selftest` checks MIDI end to end. See `docs/simulator.md`.
+- `cmake -S plugin -B plugin/build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build plugin/build` (from the repo root): the plugin, installed to `~/Library/Audio/Plug-Ins`. `--target CARMI_Check` builds headless checks of the processor. See `docs/plugin.md`.
+- `~/.platformio/penv/bin/pio run -e pico2` (add `-t upload` to flash, `pio device monitor` for the log): device build. The CPU runs at 120 MHz because PIO USB host needs a multiple of 120 MHz.
+
 ## Conventions
 
 - C++17, no exceptions or RTTI on the device, no heap allocation in the engine after startup.
-- Engine changes come with native tests (`pio test -e native`).
+- Engine and UI changes come with native tests (`pio test -e native`). `lib/ui` must not include LovyanGFX or Arduino headers; drawing goes through `ui::Canvas`.
+- Code is in `namespace carmi` (`carmi::hal`, `carmi::ui`). Headers are included by library folder: `#include "engine/engine.h"`, `"hal/serial_midi.h"`. Refer to the MIDI Library as `::midi::`, since `carmi::midi` (the engine's MIDI constants) shadows it.
+- The engine takes time as a `uint64_t` microsecond count (`update(nowUs)`), never reads a clock itself, and queues its output; that keeps it deterministic in tests.
 - UI text uses the on-screen labels from the spec exactly (e.g. `IN→ROOT`, `IN ONLY`, `BEAT 1/4`, `STEP END`).
