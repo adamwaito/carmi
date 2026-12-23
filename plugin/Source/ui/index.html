@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>CARMI</title>
+<!--
+  The plugin's face: the firmware's own 320x240 screen (drawn natively by
+  lib/ui into a framebuffer, fetched here as raw RGB565) beside the 4x3 keypad
+  and the encoder. Everything this page does is send key and encoder events;
+  all behaviour lives in the firmware code. Look follows docs/mockup.
+-->
+<style>
+:root{
+  --page:#17161a; --ink:#ebe8f0; --ink-dim:#a39dae; --line:#34313a;
+  --lcd-frame:#404040; --cyan:#5ef2f2; --mag:#e44cf0;
+  --body:#2b2830; --body-edge:#3d3943; --key:#ebe9ee; --key-alt:#c8c4ce; --key-ink:#1b1a1e;
+  --font-ui:system-ui,-apple-system,"Helvetica Neue",sans-serif;
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--page);color:var(--ink);font-family:var(--font-ui);
+  user-select:none;-webkit-user-select:none;overflow:hidden}
+main{height:100%;display:grid;place-items:center}
+.device{background:var(--body);border:1px solid var(--body-edge);border-radius:14px;padding:18px;
+  display:grid;grid-template-columns:auto 316px;gap:24px;align-items:start}
+.bezel{background:#0b0b0d;border:2px solid var(--lcd-frame);border-radius:6px;padding:6px;line-height:0}
+canvas{width:640px;height:480px;image-rendering:pixelated;image-rendering:crisp-edges;display:block;background:#000}
+.side{display:grid;gap:16px;align-content:start}
+.brand{display:flex;justify-content:space-between;align-items:baseline}
+.brand b{font-size:20px;letter-spacing:.12em}
+.brand span{font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:var(--ink-dim)}
+.knob-row{display:flex;justify-content:flex-end;align-items:center;gap:8px}
+.turn{background:transparent;border:1px solid var(--line);color:var(--ink-dim);border-radius:6px;width:32px;height:32px;cursor:pointer;font-size:14px}
+.turn:hover{color:var(--ink);border-color:var(--ink-dim)}
+.knob{width:84px;height:84px;border-radius:50%;background:radial-gradient(circle at 35% 30%,#dedbe3,#a7a3ae);
+  border:2px solid #0e0d10;position:relative;cursor:grab;touch-action:none;box-shadow:0 3px 0 #0e0d10}
+.knob.pressed{transform:translateY(2px);box-shadow:0 1px 0 #0e0d10}
+.knob-dot{position:absolute;inset:6px;border-radius:50%;transition:transform .08s}
+.knob-dot::after{content:"";position:absolute;left:50%;top:2px;width:4px;height:16px;margin-left:-2px;border-radius:2px;background:#2b2830}
+.keypad{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+.key{aspect-ratio:1;border:2px solid #0e0d10;background:var(--key);color:var(--key-ink);font:600 12px/1.1 var(--font-ui);
+  letter-spacing:.06em;border-radius:6px;cursor:pointer;display:grid;place-content:center;justify-items:center;gap:4px;
+  box-shadow:0 3px 0 #0e0d10;padding:0;position:relative;touch-action:none}
+.key.alt{background:var(--key-alt)}
+.key.down{transform:translateY(2px);box-shadow:0 1px 0 #0e0d10}
+.key.latched{outline:3px solid var(--mag);outline-offset:-5px}
+.key .glyph{font-size:18px}
+.key .led{position:absolute;top:6px;right:6px;width:7px;height:7px;border-radius:50%;background:#9a96a0}
+.key .led.on{background:#3ddc84;box-shadow:0 0 6px #3ddc84}
+.key:focus{outline:none}
+.hints{font-size:11px;line-height:1.55;color:var(--ink-dim)}
+.hints kbd{font:500 10px/1 var(--font-ui);border:1px solid var(--line);border-bottom-width:2px;border-radius:3px;padding:1px 4px;background:#1f1d23;color:var(--ink)}
+.offline{position:fixed;left:12px;bottom:8px;font-size:11px;color:#ff8a8a}
+</style>
+</head>
+<body>
+<main>
+  <section class="device" aria-label="CARMI">
+    <div class="bezel"><canvas id="screen" width="320" height="240" aria-label="CARMI screen"></canvas></div>
+    <div class="side">
+      <div class="brand"><b>CARMI</b><span>firmware UI</span></div>
+      <div class="knob-row">
+        <button class="turn" id="tl" aria-label="Turn encoder left">&#9664;</button>
+        <div class="knob" id="knob" role="button" aria-label="Encoder: drag or scroll to turn, click for OK"><div class="knob-dot" id="knobDot"></div></div>
+        <button class="turn" id="tr" aria-label="Turn encoder right">&#9654;</button>
+      </div>
+      <div class="keypad" id="keypad"></div>
+      <div class="hints">
+        <kbd>&larr;</kbd><kbd>&uarr;</kbd><kbd>&darr;</kbd><kbd>&rarr;</kbd> arrows &middot; <kbd>Return</kbd> OK &middot;
+        <kbd>Backspace</kbd> BACK (hold: panic) &middot; <kbd>Tab</kbd> PAGE &middot; <kbd>Space</kbd> PLAY &middot;
+        <kbd>M</kbd> MODE &middot; <kbd>H</kbd> HOLD &middot; <kbd>N</kbd> MENU &middot; <kbd>Shift</kbd> SHIFT &middot;
+        <kbd>[</kbd> <kbd>]</kbd> turn &middot; <kbd>/</kbd> push. Encoder: scroll or drag; <kbd>Alt</kbd>+drag = press and turn (coarse).
+      </div>
+    </div>
+  </section>
+</main>
+<div class="offline" id="offline" hidden>Not connected to the plugin (opened outside JUCE?)</div>
+<script>
+'use strict';
+const backend = window.__JUCE__ && window.__JUCE__.backend;
+if (!backend) document.getElementById('offline').hidden = false;
+const send = o => { if (backend) backend.emitEvent('input', o); };
+
+// --- screen: fetch each new frame (raw RGB565, little-endian) -------------------
+const ctx = document.getElementById('screen').getContext('2d');
+const image = ctx.createImageData(320, 240);
+let wanted = 0, busy = false;
+
+function paint(buf) {
+  const src = new Uint8Array(buf), dst = image.data;
+  if (src.length < 320 * 240 * 2) return;
+  for (let i = 0, j = 0; i < src.length; i += 2, j += 4) {
+    const v = src[i] | (src[i + 1] << 8);
+    const r = (v >> 11) & 31, g = (v >> 5) & 63, b = v & 31;
+    dst[j] = (r << 3) | (r >> 2);
+    dst[j + 1] = (g << 2) | (g >> 4);
+    dst[j + 2] = (b << 3) | (b >> 2);
+    dst[j + 3] = 255;
+  }
+  ctx.putImageData(image, 0, 0);
+}
+
+async function fetchFrames() {
+  if (busy) return;
+  busy = true;
+  try {
+    for (;;) {
+      const n = wanted;
+      const r = await fetch('frame.bin?' + n);
+      if (r.ok) paint(await r.arrayBuffer());
+      if (n === wanted) break;
+    }
+  } catch (e) {
+    console.warn('frame fetch failed', e);
+  } finally {
+    busy = false;
+  }
+}
+
+// --- keypad ---------------------------------------------------------------------
+const KEYS = [['MODE','MODE'],['HOLD','HOLD'],['PLAY','\u25B6\u275A\u275A'],['SHIFT','SHIFT'],
+              ['BACK','BACK'],['UP','\u25B2'],['OK','OK'],['PAGE','PAGE'],
+              ['LEFT','\u25C0'],['DOWN','\u25BC'],['RIGHT','\u25B6'],['MENU','MENU']];
+const ALT = new Set(['UP','DOWN','LEFT','RIGHT']);
+const keypad = document.getElementById('keypad');
+const held = new Set();   // keys this page has sent "down" for
+
+function keyDown(k, repeat) {
+  if (held.has(k) && !repeat) return;
+  held.add(k);
+  send({type: 'down', key: k, repeat: !!repeat});
+  const b = keypad.querySelector(`[data-k="${k}"]`);
+  if (b) b.classList.add('down');
+}
+function keyUp(k) {
+  if (!held.delete(k)) return;
+  send({type: 'up', key: k});
+  const b = keypad.querySelector(`[data-k="${k}"]`);
+  if (b) b.classList.remove('down');
+}
+
+for (const [k, label] of KEYS) {
+  const b = document.createElement('button');
+  b.className = 'key' + (ALT.has(k) ? ' alt' : '');
+  b.dataset.k = k;
+  b.tabIndex = -1;
+  b.setAttribute('aria-label', k === 'PLAY' ? 'Play / pause' : k.charAt(0) + k.slice(1).toLowerCase());
+  b.innerHTML = label.length <= 3 && label !== 'OK' ? `<span class="glyph">${label}</span>` : label;
+  if (k === 'PLAY') b.insertAdjacentHTML('beforeend', '<i class="led" id="playLed"></i>');
+  b.addEventListener('pointerdown', e => { e.preventDefault(); b.setPointerCapture(e.pointerId); keyDown(k); });
+  b.addEventListener('pointerup', () => keyUp(k));
+  b.addEventListener('pointercancel', () => keyUp(k));
+  keypad.appendChild(b);
+}
+
+// Computer keyboard: the simulator's map (docs/simulator.md).
+const CODES = {
+  ArrowUp:'UP', ArrowDown:'DOWN', ArrowLeft:'LEFT', ArrowRight:'RIGHT',
+  Enter:'OK', NumpadEnter:'OK', Backspace:'BACK', Escape:'BACK', Tab:'PAGE', Space:'PLAY',
+  KeyM:'MODE', KeyH:'HOLD', KeyN:'MENU', ShiftLeft:'SHIFT', ShiftRight:'SHIFT',
+  F13:'MODE', F14:'HOLD', F15:'PLAY', F16:'SHIFT', F17:'BACK', F18:'UP',
+  F19:'OK', F20:'PAGE', F21:'LEFT', F22:'DOWN', F23:'RIGHT', F24:'MENU',
+};
+let slashDown = false;
+
+document.addEventListener('keydown', e => {
+  if (e.metaKey || e.ctrlKey) return;  // leave Cmd/Ctrl shortcuts to the host
+  if (e.code === 'BracketLeft' || e.code === 'BracketRight') {
+    e.preventDefault();
+    turn(e.code === 'BracketRight' ? 1 : -1);
+    return;
+  }
+  if (e.code === 'Slash') {
+    e.preventDefault();
+    if (!slashDown) { slashDown = true; send({type: 'encDown'}); }
+    return;
+  }
+  const k = CODES[e.code];
+  if (!k) return;
+  e.preventDefault();
+  if (e.repeat && k === 'SHIFT') return;
+  keyDown(k, e.repeat);
+});
+document.addEventListener('keyup', e => {
+  if (e.code === 'Slash') {
+    e.preventDefault();
+    if (slashDown) { slashDown = false; send({type: 'encUp'}); }
+    return;
+  }
+  const k = CODES[e.code];
+  if (!k) return;
+  e.preventDefault();
+  keyUp(k);
+});
+// Losing focus mid-press would leave a key (often Shift) stuck down.
+window.addEventListener('blur', () => {
+  for (const k of [...held]) keyUp(k);
+  if (slashDown) { slashDown = false; send({type: 'encUp'}); }
+});
+document.addEventListener('contextmenu', e => e.preventDefault());
+
+// --- encoder --------------------------------------------------------------------
+const knob = document.getElementById('knob'), knobDot = document.getElementById('knobDot');
+let angle = 0;
+function turn(d) {
+  if (!d) return;
+  send({type: 'turn', delta: d});
+  angle += 15 * d;
+  knobDot.style.transform = `rotate(${angle}deg)`;
+}
+document.getElementById('tl').addEventListener('click', () => turn(-1));
+document.getElementById('tr').addEventListener('click', () => turn(1));
+
+// Drag up/down to turn (fine). Alt+drag holds the encoder down while turning
+// (coarse, as press-and-turn on the device). A click without a drag is a push.
+let drag = null;
+const DRAG_PX = 10;
+knob.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  knob.setPointerCapture(e.pointerId);
+  drag = {y: e.clientY, acc: 0, moved: false, pressed: false, alt: e.altKey};
+  knob.classList.add('pressed');
+});
+knob.addEventListener('pointermove', e => {
+  if (!drag) return;
+  drag.acc += drag.y - e.clientY;
+  drag.y = e.clientY;
+  while (Math.abs(drag.acc) >= DRAG_PX) {
+    const d = drag.acc > 0 ? 1 : -1;
+    drag.acc -= d * DRAG_PX;
+    if (!drag.moved) {
+      drag.moved = true;
+      if (drag.alt) { drag.pressed = true; send({type: 'encDown'}); }
+    }
+    turn(d);
+  }
+});
+function endDrag() {
+  if (!drag) return;
+  if (!drag.moved) { send({type: 'encDown'}); send({type: 'encUp'}); }
+  else if (drag.pressed) send({type: 'encUp'});
+  drag = null;
+  knob.classList.remove('pressed');
+}
+knob.addEventListener('pointerup', endDrag);
+knob.addEventListener('pointercancel', endDrag);
+
+// Scroll anywhere: a mouse wheel notch is one detent; trackpads are accumulated.
+let wheelAcc = 0;
+document.addEventListener('wheel', e => {
+  e.preventDefault();
+  if (e.deltaMode !== 0) { turn(e.deltaY < 0 ? 1 : -1); return; }
+  wheelAcc -= e.deltaY;
+  while (Math.abs(wheelAcc) >= 40) {
+    const d = wheelAcc > 0 ? 1 : -1;
+    wheelAcc -= d * 40;
+    turn(d);
+  }
+}, {passive: false});
+
+// --- from the plugin --------------------------------------------------------------
+if (backend) {
+  backend.addEventListener('frame', s => {
+    wanted = s.frame;
+    fetchFrames();
+    keypad.querySelector('[data-k="SHIFT"]').classList.toggle('latched', !!s.shift);
+    document.getElementById('playLed').classList.toggle('on', !!s.playing);
+  });
+}
+fetchFrames();
+</script>
+</body>
+</html>
