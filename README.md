@@ -1,23 +1,49 @@
 # CARMI
 
-Creative Arpeggio MIDI Instrument: a hardware MIDI arpeggiator and chord controller on a Raspberry Pi Pico 2, with a 12-key pad, one encoder and a 320×240 colour LCD.
+Creative Arpeggio MIDI Instrument: a hardware MIDI arpeggiator and chord controller. It sits between a keyboard and a synth, or after a sequencer. It also runs standalone: its own keys play chords, with its own transport and internal clock.
 
-- `CLAUDE.md`: project context for Claude Code (hardware, architecture, build order, open questions).
-- `docs/CARMI-spec.md`: full feature and UI spec.
-- `docs/mockup/carmi-mockup.html`: interactive mockup of every screen (open in a browser).
-- `docs/mockup-reference.md`: how the mockup's JS maps to firmware modules.
-- `docs/display.md`: screen layout, colour palette and U8g2 fonts.
-- `firmware/platformio.ini`: starter PlatformIO config (Pico 2 + native tests).
+The hardware is a Raspberry Pi Pico 2 with 12 keys in a 4×3 grid, one push encoder, a 320×240 colour LCD, and MIDI in and out (DIN/TRS plus USB).
 
-## Getting started in VS Code
+## What's here
 
-1. Make a folder (e.g. `carmi`), unzip this package into it, and run `git init`.
-2. Install the **PlatformIO IDE** extension in VS Code, and the Claude Code extension if you haven't.
-3. Open the folder in VS Code and start Claude Code there. It reads `CLAUDE.md` automatically.
-4. Plug in the Pico 2. The first upload may need BOOTSEL held while plugging in; after that PlatformIO uploads over USB.
+- `firmware/`: a PlatformIO project. The musical engine and the UI are plain C++17 with no hardware code, so they are unit-tested on a computer and shared by the device, a desktop simulator and the plugin.
+- `plugin/`: a JUCE plugin (VST3, AU MIDI effect, standalone app). It runs the same engine and the firmware's own screen, so CARMI can be tried in a DAW.
+- `docs/`: the feature and UI spec, an interactive mockup of every screen, the display and font plan, the build status, and breadboard bring-up notes.
 
-## A first prompt for Claude Code
+## Building
 
-> Read CLAUDE.md and docs/CARMI-spec.md. Scaffold the firmware as described in CLAUDE.md (engine / ui / hal libraries, native test env), then start build-order step 1: an arp engine in lib/engine with UP, DOWN, UP DOWN, CONVERGE, DIVERGE, PINKY UP, THUMB UP, PLAYED and RANDOM, plus rate, range/direction, gate, distance and octave, with native unit tests. Then wire it to serial MIDI in/out on the Pico 2 with the internal clock so I can play it from a keyboard. Ask me for pin numbers before writing pins.h.
+From `firmware/`, with PlatformIO:
 
-Good follow-ups once that plays: USB MIDI and external clock; the display driver with one U8g2 font on screen; then the ARP tab.
+    pio test -e native                         # unit tests
+    pio run -e sim && .pio/build/sim/program   # desktop simulator (brew install sdl2 rtmidi pkg-config)
+    pio run -e pico2 -t upload                 # flash a Pico 2
+
+From the repo root, with JUCE 8 or later (`-DCARMI_JUCE_DIR=/path/to/JUCE`):
+
+    cmake -S plugin -B plugin/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+    cmake --build plugin/build
+
+Details are in `docs/simulator.md`, `docs/plugin.md` and `docs/bringup.md`.
+
+## Current progress
+
+Working on build step 1, the core arpeggiator played from an external keyboard:
+
+- The arp engine is done: nine modes, synced and free rates, range and direction, gate, distance, octave, and note tracking.
+- The ARP tab, the desktop simulator (with Mac MIDI in and out) and the plugin all work.
+- On the breadboard prototype, the display works. The USB macropad and MIDI through a real synth haven't been confirmed yet.
+
+`docs/STATUS.md` has the detail.
+
+## Plan
+
+1. Finish the arpeggiator: hold, swing, velocity, retrigger, external MIDI clock and USB MIDI.
+2. Step editor and velocity page.
+3. Chords on CARMI's own keys, and play mode.
+4. Chord sequencer, the rest of the chord system, keyboard split, menus, and saving and loading presets.
+
+After that: a custom PCB with hot-swap keys and optional per-key LEDs, and an enclosure.
+
+## How this was made
+
+Designed and directed by me with assistance from Claude Code.
